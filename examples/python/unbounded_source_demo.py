@@ -22,6 +22,10 @@ This example demonstrates how to implement a custom UnboundedSource in
 Python using the new UnboundedSource/UnboundedReader API (which is
 internally wrapped as a Splittable DoFn).
 
+It also demonstrates BoundedReadFromUnboundedSource, which reads a
+bounded amount of data from an UnboundedSource — the Python equivalent
+of Java's BoundedReadFromUnboundedSource.
+
 The source generates integers [0, N) with:
   - Timestamps: each element i has timestamp = epoch + i seconds
   - Watermarks: advances with the element count
@@ -40,6 +44,7 @@ import logging
 import sys
 
 import apache_beam as beam
+from apache_beam.io.iobase import BoundedReadFromUnboundedSource
 from apache_beam.io.iobase import CheckpointMark
 from apache_beam.io.iobase import Read
 from apache_beam.io.iobase import UnboundedReader
@@ -72,7 +77,7 @@ class CounterCheckpointMark(CheckpointMark):
 # =============================================================================
 
 class CounterUnboundedReader(UnboundedReader):
-  """Reads integers from 0 up to source.num_elements.
+  """Reads integers from 0 up to ../...num_elements.
 
   Supports checkpoint/resume: if created with a CounterCheckpointMark,
   it resumes from that count.
@@ -263,8 +268,49 @@ def run(argv=None):
   print(f'  Combined: {all_elements}')
   print(f'PASS: Checkpoint/resume produced all {n} elements')
 
+  # --- Test 7: BoundedReadFromUnboundedSource ---
+  # Reads a bounded number of records from an unbounded source using
+  # the non-SDF pipeline: Create -> Split -> Reshuffle -> Read -> StripIds
+  print('\n--- Test 7: BoundedReadFromUnboundedSource ---')
+  with TestPipeline(argv=pipeline_args) as p:
+    result = (
+        p
+        | 'BoundedRead' >> BoundedReadFromUnboundedSource(
+            CounterUnboundedSource(n), max_num_records=n))
+    assert_that(result, equal_to(list(range(n))), label='VerifyBounded')
+  print(f'PASS: BoundedReadFromUnboundedSource read {n} elements')
+
+  # --- Test 8: Read.with_max_num_records() ---
+  # Convenience method that returns a BoundedReadFromUnboundedSource.
+  # Reads only the first 10 elements (or n if n < 10).
+  bounded_n = min(10, n)
+  print(f'\n--- Test 8: Read.with_max_num_records({bounded_n}) ---')
+  with TestPipeline(argv=pipeline_args) as p:
+    result = (
+        p
+        | 'ReadMaxRecords' >>
+        Read(CounterUnboundedSource(n)).with_max_num_records(bounded_n))
+    assert_that(
+        result,
+        equal_to(list(range(bounded_n))),
+        label='VerifyMaxRecords')
+  print(f'PASS: with_max_num_records({bounded_n}) read '
+        f'{list(range(bounded_n))}')
+
+  # --- Test 9: BoundedReadFromUnboundedSource + Map ---
+  print('\n--- Test 9: BoundedReadFromUnboundedSource + Map ---')
+  with TestPipeline(argv=pipeline_args) as p:
+    result = (
+        p
+        | 'BoundedRead2' >> BoundedReadFromUnboundedSource(
+            CounterUnboundedSource(n), max_num_records=n)
+        | 'Triple' >> beam.Map(lambda x: x * 3))
+    expected = [x * 3 for x in range(n)]
+    assert_that(result, equal_to(expected), label='VerifyTripled')
+  print(f'PASS: BoundedRead + Map(x*3) = {expected}')
+
   print('\n' + '=' * 60)
-  print('ALL 6 TESTS PASSED')
+  print('ALL 9 TESTS PASSED')
   print('=' * 60)
 
 

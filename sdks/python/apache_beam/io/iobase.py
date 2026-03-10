@@ -34,10 +34,12 @@ the sink.
 import logging
 import math
 import random
+import time
 import uuid
 from collections import namedtuple
 from typing import Any
 from typing import Iterator
+from typing import List
 from typing import Optional
 from typing import Tuple
 from typing import Union
@@ -65,6 +67,7 @@ from apache_beam.utils import urns
 from apache_beam.utils.windowed_value import WindowedValue
 
 __all__ = [
+    'BoundedReadFromUnboundedSource',
     'BoundedSource',
     'CheckpointMark',
     'RangeTracker',
@@ -251,7 +254,7 @@ class CheckpointMark(object):
 
   Implementations of this class should be picklable (serializable).
   """
-  def finalize_checkpoint(self):
+  def finalize_checkpoint(self) -> None:
     """Called by the system to signal that this checkpoint mark has been
     committed along with all the records which have been read from the
     UnboundedReader since the previous checkpoint was taken.
@@ -271,7 +274,7 @@ class CheckpointMark(object):
 
 class _NoopCheckpointMark(CheckpointMark):
   """A checkpoint mark that does nothing when finalized."""
-  def finalize_checkpoint(self):
+  def finalize_checkpoint(self) -> None:
     pass
 
 
@@ -296,7 +299,11 @@ class UnboundedSource(SourceBase):
 
     p | Read(MySource()) | beam.Map(process_element)
   """
-  def split(self, desired_num_splits, pipeline_options=None):
+  def split(
+      self,
+      desired_num_splits: int,
+      pipeline_options: Optional[Any] = None,
+  ) -> List['UnboundedSource']:
     """Returns a list of UnboundedSource objects representing the instances
     of this source that should be used when executing the workflow.
 
@@ -313,7 +320,11 @@ class UnboundedSource(SourceBase):
     """
     raise NotImplementedError
 
-  def create_reader(self, pipeline_options, checkpoint_mark=None):
+  def create_reader(
+      self,
+      pipeline_options: Optional[Any],
+      checkpoint_mark: Optional[CheckpointMark] = None,
+  ) -> 'UnboundedReader':
     """Create a new UnboundedReader to read from this source, resuming from
     the given checkpoint if present.
 
@@ -327,7 +338,7 @@ class UnboundedSource(SourceBase):
     """
     raise NotImplementedError
 
-  def get_checkpoint_mark_coder(self):
+  def get_checkpoint_mark_coder(self) -> coders.Coder:
     """Returns a Coder for encoding and decoding checkpoint marks for this
     source.
 
@@ -335,7 +346,7 @@ class UnboundedSource(SourceBase):
     """
     return coders.registry.get_coder(object)
 
-  def requires_deduping(self):
+  def requires_deduping(self) -> bool:
     """Returns whether this source requires explicit deduplication.
 
     This is needed if the underlying data source can return the same record
@@ -346,11 +357,34 @@ class UnboundedSource(SourceBase):
     """
     return False
 
-  def default_output_coder(self):
+  def default_output_coder(self) -> coders.Coder:
     return coders.registry.get_coder(object)
 
-  def is_bounded(self):
+  def is_bounded(self) -> bool:
     return False
+
+  def _validate_deduping(self) -> None:
+    """Validates that get_current_record_id is properly overridden on the
+    reader when requires_deduping() returns True.
+
+    This is called internally when creating readers through the SDF wrapper
+    or . Subclasses should not need to call
+    this directly.
+
+    Raises:
+      NotImplementedError: if requires_deduping() is True but the reader
+        class does not override get_current_record_id().
+    """
+    if self.requires_deduping():
+      reader = self.create_reader(None)
+      reader_cls = type(reader)
+      if reader_cls.get_current_record_id is UnboundedReader.get_current_record_id:
+        raise NotImplementedError(
+            'UnboundedSource %s has requires_deduping() == True, but its '
+            'reader %s does not override get_current_record_id(). '
+            'Either implement get_current_record_id() on the reader or '
+            'set requires_deduping() to return False.' %
+            (type(self).__name__, reader_cls.__name__))
 
 
 class UnboundedReader(object):
@@ -359,18 +393,30 @@ class UnboundedReader(object):
   A given UnboundedReader object will only be accessed by a single thread
   at once.
 
-  Subclasses must implement:
-    - start()
-    - advance()
-    - get_current()
-    - get_current_timestamp()
-    - get_watermark()
-    - get_checkpoint_mark()
-    - close()
-  """
-  BACKLOG_UNKNOWN = -1
+  Methods are organized into three groups:
 
-  def start(self):
+  **Lifecycle methods** – control the reader's iteration state:
+    - ``start()``
+    - ``advance()``
+    - ``close()``
+
+  **Current record state** – access properties of the last-read record
+  (only valid after ``start()`` or ``advance()`` returns True):
+    - ``get_current()``
+    - ``get_current_timestamp()``
+    - ``get_current_record_id()``
+
+  **Source-level state** – reader-wide progress and checkpointing:
+    - ``get_watermark()``
+    - ``get_checkpoint_mark()``
+    - ``get_split_backlog_bytes()``
+    - ``get_current_source()``
+  """
+  BACKLOG_UNKNOWN: int = -1
+
+  # --- Lifecycle methods ---
+
+  def start(self) -> bool:
     """Initializes the reader and advances to the first record.
 
     If the reader has been restored from a checkpoint then it should
@@ -383,7 +429,7 @@ class UnboundedReader(object):
     """
     raise NotImplementedError
 
-  def advance(self):
+  def advance(self) -> bool:
     """Advances the reader to the next valid record.
 
     Returns:
@@ -392,7 +438,13 @@ class UnboundedReader(object):
     """
     raise NotImplementedError
 
-  def get_current(self):
+  def close(self) -> None:
+    """Closes the reader, releasing any resources."""
+    pass
+
+  # --- Current record state ---
+
+  def get_current(self) -> Any:
     """Returns the value of the data item that was read by the last
     successful start() or advance() call.
 
@@ -403,7 +455,7 @@ class UnboundedReader(object):
     """
     raise NotImplementedError
 
-  def get_current_timestamp(self):
+  def get_current_timestamp(self) -> timestamp.Timestamp:
     """Returns the timestamp associated with the current data item.
 
     Returns:
@@ -411,19 +463,21 @@ class UnboundedReader(object):
     """
     return timestamp.MIN_TIMESTAMP
 
-  def get_current_record_id(self):
+  def get_current_record_id(self) -> bytes:
     """Returns a unique identifier for the current record.
 
     This should be the same for each instance of the same logical record
     read from the underlying data source. It is only necessary to override
-    this if requires_deduping() returns True.
+    this if requires_deduping() returns True on the source.
 
     Returns:
       a bytes object of at least 16 bytes to avoid collisions.
     """
     return b''
 
-  def get_watermark(self):
+  # --- Source-level state ---
+
+  def get_watermark(self) -> timestamp.Timestamp:
     """Returns a timestamp before or at the timestamps of all future elements
     read by this reader.
 
@@ -435,7 +489,7 @@ class UnboundedReader(object):
     """
     raise NotImplementedError
 
-  def get_checkpoint_mark(self):
+  def get_checkpoint_mark(self) -> CheckpointMark:
     """Returns a CheckpointMark representing the progress of this reader.
 
     Returns:
@@ -443,7 +497,7 @@ class UnboundedReader(object):
     """
     raise NotImplementedError
 
-  def get_split_backlog_bytes(self):
+  def get_split_backlog_bytes(self) -> int:
     """Returns the size of the backlog of unread data in the underlying
     data source represented by this split of this source.
 
@@ -452,17 +506,13 @@ class UnboundedReader(object):
     """
     return UnboundedReader.BACKLOG_UNKNOWN
 
-  def get_current_source(self):
+  def get_current_source(self) -> 'UnboundedSource':
     """Returns the UnboundedSource that created this reader.
 
     Returns:
       the UnboundedSource.
     """
     raise NotImplementedError
-
-  def close(self):
-    """Closes the reader, releasing any resources."""
-    pass
 
 
 class RangeTracker(object):
@@ -1147,6 +1197,54 @@ class Read(ptransform.PTransform):
     """
     super().__init__()
     self.source = source
+
+  def with_max_num_records(
+      self, max_num_records: int) -> 'BoundedReadFromUnboundedSource':
+    """Returns a ``BoundedReadFromUnboundedSource`` that reads at most
+    ``max_num_records`` from this unbounded source.
+
+    This is the Python equivalent of Java's
+    ``Read.Unbounded.withMaxNumRecords()``.
+
+    Args:
+      max_num_records: Maximum number of records to read.
+
+    Returns:
+      A BoundedReadFromUnboundedSource transform.
+
+    Raises:
+      TypeError: if the source is not an UnboundedSource.
+    """
+    if not isinstance(self.source, UnboundedSource):
+      raise TypeError(
+          'with_max_num_records() can only be used with UnboundedSource. '
+          'Got %s.' % type(self.source).__name__)
+    return BoundedReadFromUnboundedSource(
+        self.source, max_num_records=max_num_records)
+
+  def with_max_read_time(
+      self, duration_secs: float) -> 'BoundedReadFromUnboundedSource':
+    """Returns a ``BoundedReadFromUnboundedSource`` that reads for at most
+    ``duration_secs`` seconds from this unbounded source.
+
+    This is the Python equivalent of Java's
+    ``Read.Unbounded.withMaxReadTime()``.
+
+    Args:
+      duration_secs: Maximum time in seconds to read.
+
+    Returns:
+      A BoundedReadFromUnboundedSource transform.
+
+    Raises:
+      TypeError: if the source is not an UnboundedSource.
+    """
+    if not isinstance(self.source, UnboundedSource):
+      raise TypeError(
+          'with_max_read_time() can only be used with UnboundedSource. '
+          'Got %s.' % type(self.source).__name__)
+    return BoundedReadFromUnboundedSource(
+        self.source, max_read_time_secs=duration_secs)
 
   @staticmethod
   def get_desired_chunk_size(total_size):
@@ -2186,15 +2284,12 @@ class _UnboundedSourceRestriction(object):
     self._checkpoint = checkpoint
     self._watermark = watermark or timestamp.MIN_TIMESTAMP
 
-  @property
   def source(self):
     return self._source
 
-  @property
   def checkpoint(self):
     return self._checkpoint
 
-  @property
   def watermark(self):
     return self._watermark
 
@@ -2273,8 +2368,8 @@ class _UnboundedSourceRestrictionTracker(RestrictionTracker):
   def _ensure_reader(self):
     if self._current_reader is None:
       self._current_reader = (
-          self._initial_restriction.source.create_reader(
-              self._pipeline_options, self._initial_restriction.checkpoint))
+          self._initial_restriction.source().create_reader(
+              self._pipeline_options, self._initial_restriction.checkpoint()))
 
   def current_restriction(self):
     if self._current_reader is None or not self._reader_started:
@@ -2308,7 +2403,7 @@ class _UnboundedSourceRestrictionTracker(RestrictionTracker):
 
   def current_progress(self):
     if isinstance(
-        self._initial_restriction.source, _EmptyUnboundedSource):
+        self._initial_restriction.source(), _EmptyUnboundedSource):
       return RestrictionProgress(completed=1, remaining=0)
 
     if self._current_reader is not None:
@@ -2386,7 +2481,7 @@ class _UnboundedSourceRestrictionTracker(RestrictionTracker):
     """
     current = self.current_restriction()
 
-    if isinstance(current.source, _EmptyUnboundedSource):
+    if isinstance(current.source(), _EmptyUnboundedSource):
       return None
 
     if not self._reader_started:
@@ -2400,7 +2495,7 @@ class _UnboundedSourceRestrictionTracker(RestrictionTracker):
 
     # Transition the reader to the empty reader
     self._current_reader = _EmptyUnboundedReader(
-        _EMPTY_UNBOUNDED_SOURCE, current.checkpoint)
+        _EMPTY_UNBOUNDED_SOURCE, current.checkpoint())
     self._done = True
 
     return (primary, residual)
@@ -2408,7 +2503,7 @@ class _UnboundedSourceRestrictionTracker(RestrictionTracker):
   def check_done(self):
     return isinstance(
         getattr(self, '_current_reader', None) or
-        self._initial_restriction.source,
+        self._initial_restriction.source(),
         (_EmptyUnboundedSource, _EmptyUnboundedReader))
 
   def is_bounded(self):
@@ -2419,9 +2514,9 @@ class _UnboundedSourceRestrictionCoder(coders.Coder):
   """Coder for _UnboundedSourceRestriction objects."""
   def encode(self, restriction):
     return pickler.dumps((
-        restriction.source,
-        restriction.checkpoint,
-        restriction.watermark))
+        restriction.source(),
+        restriction.checkpoint(),
+        restriction.watermark()))
 
   def decode(self, encoded):
     source, checkpoint, watermark = pickler.loads(encoded)
@@ -2457,15 +2552,15 @@ class _UnboundedSourceRestrictionProvider(core.RestrictionProvider):
 
   def split(self, element, restriction):
     """Splits by delegating to UnboundedSource.split()."""
-    source = restriction.source
+    source = restriction.source()
 
     if isinstance(source, _EmptyUnboundedSource):
       return
 
     # The UnboundedSource API does not support splitting after a meaningful
     # checkpoint has been created.
-    if (restriction.checkpoint is not None and
-        not isinstance(restriction.checkpoint, _NoopCheckpointMark)):
+    if (restriction.checkpoint() is not None and
+        not isinstance(restriction.checkpoint(), _NoopCheckpointMark)):
       yield restriction
       return
 
@@ -2474,7 +2569,7 @@ class _UnboundedSourceRestrictionProvider(core.RestrictionProvider):
           _DEFAULT_DESIRED_NUM_SPLITS, self._pipeline_options)
       for split_source in splits:
         yield _UnboundedSourceRestriction(
-            split_source, None, restriction.watermark)
+            split_source, None, restriction.watermark())
     except Exception as e:
       _LOGGER.warning(
           'Exception while splitting source: %s. Source not split.', e)
@@ -2482,7 +2577,7 @@ class _UnboundedSourceRestrictionProvider(core.RestrictionProvider):
 
   def restriction_size(self, element, restriction):
     """Returns a size estimate for the given restriction."""
-    if isinstance(restriction.source, _EmptyUnboundedSource):
+    if isinstance(restriction.source(), _EmptyUnboundedSource):
       return 0
     return 1
 
@@ -2513,7 +2608,7 @@ class _SDFUnboundedSourceReader(PTransform):
 
     class _ManualWatermarkEstimatorProvider(core.WatermarkEstimatorProvider):
       def initial_estimator_state(self, element, restriction):
-        return restriction.watermark or timestamp.MIN_TIMESTAMP
+        return restriction.watermark() or timestamp.MIN_TIMESTAMP
 
       def create_watermark_estimator(self, estimator_state):
         if estimator_state is None:
@@ -2566,13 +2661,13 @@ class _SDFUnboundedSourceReader(PTransform):
         # Register checkpoint finalization if we have a non-trivial
         # checkpoint
         current = restriction_tracker.current_restriction()
-        checkpoint = current.checkpoint
+        checkpoint = current.checkpoint()
         if (checkpoint is not None and
             not isinstance(checkpoint, _NoopCheckpointMark)):
           bundle_finalizer.register(checkpoint.finalize_checkpoint)
 
         # Update watermark even if no elements were output
-        current_watermark = current.watermark
+        current_watermark = current.watermark()
         if current_watermark is not None:
           if not isinstance(current_watermark, timestamp.Timestamp):
             current_watermark = timestamp.Timestamp.of(
@@ -2585,7 +2680,7 @@ class _SDFUnboundedSourceReader(PTransform):
 
         # If the source is the empty marker, we are done.
         # Otherwise signal the runner to resume later.
-        if not isinstance(current.source, _EmptyUnboundedSource):
+        if not isinstance(current.source(), _EmptyUnboundedSource):
           yield core.ProcessContinuation.resume()
 
     return SDFUnboundedSourceDoFn(self._data_to_display)
@@ -2598,3 +2693,233 @@ class _SDFUnboundedSourceReader(PTransform):
 
   def display_data(self):
     return self._data_to_display
+
+
+# ---------------------------------------------------------------------------
+# BoundedReadFromUnboundedSource
+# ---------------------------------------------------------------------------
+
+# Backoff configuration for waiting on reader data
+_BACKOFF_INITIAL_INTERVAL_SECS = 0.01  # 10ms
+_BACKOFF_MAX_INTERVAL_SECS = 10.0      # 10s
+_BACKOFF_MULTIPLIER = 2.0
+
+
+class BoundedReadFromUnboundedSource(PTransform):
+  """A ``PTransform`` that reads a bounded amount of data from an
+  ``UnboundedSource``, specified as one or both of a maximum number of
+  elements or a maximum period of time to read.
+
+  This is the Python equivalent of Java's ``BoundedReadFromUnboundedSource``.
+  It uses simple DoFns (not SDF) to split the source, reshuffle, and read.
+
+  The pipeline structure is::
+
+      Create(shard) -> SplitFn -> Reshuffle -> ReadFn -> [Distinct] -> StripIds
+
+  If the source's ``requires_deduping()`` returns True, a ``Distinct`` step
+  is inserted to remove duplicate records by record id.
+
+  Usage::
+
+      p | Read(MyUnboundedSource()).with_max_num_records(1000)
+      p | Read(MyUnboundedSource()).with_max_read_time(duration_secs=60)
+      p | BoundedReadFromUnboundedSource(
+              MyUnboundedSource(),
+              max_num_records=1000,
+              max_read_time_secs=60)
+  """
+  def __init__(
+      self,
+      source: UnboundedSource,
+      max_num_records: int = int(1e18),
+      max_read_time_secs: Optional[float] = None,
+  ) -> None:
+    super().__init__()
+    if not isinstance(source, UnboundedSource):
+      raise TypeError(
+          'BoundedReadFromUnboundedSource requires an UnboundedSource. '
+          'Got %s.' % type(source).__name__)
+    self._source = source
+    self._max_num_records = max_num_records
+    self._max_read_time_secs = max_read_time_secs
+
+  def with_max_num_records(
+      self, max_num_records: int) -> 'BoundedReadFromUnboundedSource':
+    """Returns a new transform with the specified maximum number of records."""
+    return BoundedReadFromUnboundedSource(
+        self._source, max_num_records, self._max_read_time_secs)
+
+  def with_max_read_time(
+      self, duration_secs: float) -> 'BoundedReadFromUnboundedSource':
+    """Returns a new transform with the specified maximum read time."""
+    return BoundedReadFromUnboundedSource(
+        self._source, self._max_num_records, duration_secs)
+
+  def expand(self, pbegin):
+    shard = _BoundedReadShard(
+        source=self._source,
+        max_num_records=self._max_num_records,
+        max_read_time_secs=self._max_read_time_secs)
+
+    read = (
+        pbegin
+        | 'Create' >> beam.Create([shard])
+        | 'Split' >> core.ParDo(_SplitFn())
+        | 'Reshuffle' >> beam.Reshuffle()
+        | 'Read' >> core.ParDo(_ReadFn()))
+
+    if self._source.requires_deduping():
+      # Deduplicate by record id
+      read = (
+          read
+          | 'KeyByRecordId' >> beam.Map(lambda x: (x[1], x))
+          | 'Distinct' >> beam.Distinct()
+          | 'Values' >> beam.Values())
+
+    return read | 'StripIds' >> beam.Map(lambda x: x[0])
+
+  def display_data(self):
+    dd = {
+        'source': DisplayDataItem(
+            self._source.__class__, label='Read Source'),
+        'source_dd': self._source
+    }
+    if self._max_num_records != int(1e18):
+      dd['maxRecords'] = DisplayDataItem(
+          self._max_num_records, label='Maximum Read Records')
+    if self._max_read_time_secs is not None:
+      dd['maxReadTime'] = DisplayDataItem(
+          self._max_read_time_secs, label='Maximum Read Time (secs)')
+    return dd
+
+
+class _BoundedReadShard(object):
+  """A shard wrapping an UnboundedSource with bounds on records and time.
+
+  This is the Python equivalent of Java's
+  ``BoundedReadFromUnboundedSource.Shard``.
+  """
+  def __init__(
+      self,
+      source: UnboundedSource,
+      max_num_records: int,
+      max_read_time_secs: Optional[float] = None,
+  ) -> None:
+    self.source = source
+    self.max_num_records = max_num_records
+    self.max_read_time_secs = max_read_time_secs
+
+
+class _SplitFn(core.DoFn):
+  """Splits a _BoundedReadShard into multiple shards by delegating to
+  UnboundedSource.split().
+
+  This is the Python equivalent of Java's
+  ``BoundedReadFromUnboundedSource.SplitFn``.
+  """
+  @staticmethod
+  def _num_initial_splits(num_records: int) -> int:
+    """Pick number of initial splits based on record count."""
+    max_splits = 100
+    records_per_split = 10000
+    return min(max_splits, num_records // records_per_split + 1)
+
+  @staticmethod
+  def _split_num_records(num_records: int, num_splits: int) -> List[int]:
+    """Divide num_records into num_splits approximately equal parts."""
+    base = num_records // num_splits
+    remainder = num_records % num_splits
+    result = [base] * num_splits
+    for i in range(remainder):
+      result[i] += 1
+    return result
+
+  def process(self, shard, *args, **kwargs):
+    num_initial_splits = self._num_initial_splits(shard.max_num_records)
+    try:
+      splits = shard.source.split(num_initial_splits)
+    except Exception as e:
+      _LOGGER.warning(
+          'Exception while splitting source: %s. Source not split.', e)
+      yield shard
+      return
+
+    num_splits = len(splits)
+    if num_splits == 0:
+      return
+
+    records_per_split = self._split_num_records(
+        shard.max_num_records, num_splits)
+
+    for i, split_source in enumerate(splits):
+      yield _BoundedReadShard(
+          source=split_source,
+          max_num_records=records_per_split[i],
+          max_read_time_secs=shard.max_read_time_secs)
+
+
+class _ReadFn(core.DoFn):
+  """Reads elements from a _BoundedReadShard's UnboundedSource with
+  exponential backoff.
+
+  Outputs (value, record_id) tuples.
+
+  This is the Python equivalent of Java's
+  ``BoundedReadFromUnboundedSource.ReadFn``.
+  """
+  @staticmethod
+  def _advance_with_backoff(
+      reader: UnboundedReader,
+      end_time: Optional[float],
+  ) -> bool:
+    """Try to advance the reader with exponential backoff.
+
+    Returns True if the reader advanced successfully, False if backoff
+    is exhausted or the time limit has been reached.
+    """
+    sleep_secs = _BACKOFF_INITIAL_INTERVAL_SECS
+    while True:
+      if sleep_secs > _BACKOFF_MAX_INTERVAL_SECS:
+        return False
+      if end_time is not None and time.time() > end_time:
+        return False
+      if reader.advance():
+        return True
+      time.sleep(sleep_secs)
+      sleep_secs *= _BACKOFF_MULTIPLIER
+
+  def process(self, shard, *args, **kwargs):
+    end_time = None
+    if shard.max_read_time_secs is not None:
+      end_time = time.time() + shard.max_read_time_secs
+
+    if shard.max_num_records <= 0:
+      return
+    if (shard.max_read_time_secs is not None and
+        shard.max_read_time_secs <= 0):
+      return
+
+    reader = shard.source.create_reader(None)
+    try:
+      for i in range(shard.max_num_records):
+        if i == 0:
+          available = reader.start()
+        else:
+          available = reader.advance()
+
+        if not available:
+          if not self._advance_with_backoff(reader, end_time):
+            break
+
+        value = reader.get_current()
+        record_id = reader.get_current_record_id()
+        ts = reader.get_current_timestamp()
+        if not isinstance(ts, timestamp.Timestamp):
+          ts = timestamp.Timestamp.of(ts)
+        yield window.TimestampedValue((value, record_id), ts)
+
+      # Finalize the checkpoint on completion
+      reader.get_checkpoint_mark().finalize_checkpoint()
+    finally:
+      reader.close()

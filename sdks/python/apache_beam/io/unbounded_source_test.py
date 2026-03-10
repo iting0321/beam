@@ -25,6 +25,7 @@ from apache_beam.io.iobase import CheckpointMark
 from apache_beam.io.iobase import NOOP_CHECKPOINT_MARK
 from apache_beam.io.iobase import UnboundedReader
 from apache_beam.io.iobase import UnboundedSource
+from apache_beam.io.iobase import BoundedReadFromUnboundedSource
 from apache_beam.io.iobase import _EmptyUnboundedSource
 from apache_beam.io.iobase import _NoopCheckpointMark
 from apache_beam.io.iobase import _UnboundedSourceRestriction
@@ -319,17 +320,17 @@ class UnboundedSourceRestrictionTest(unittest.TestCase):
   def test_restriction_creation(self):
     source = _CounterUnboundedSource(10)
     restriction = _UnboundedSourceRestriction(source)
-    self.assertEqual(restriction.source, source)
-    self.assertIsNone(restriction.checkpoint)
-    self.assertEqual(restriction.watermark, MIN_TIMESTAMP)
+    self.assertEqual(restriction.source(), source)
+    self.assertIsNone(restriction.checkpoint())
+    self.assertEqual(restriction.watermark(), MIN_TIMESTAMP)
 
   def test_restriction_with_checkpoint(self):
     source = _CounterUnboundedSource(10)
     checkpoint = _CounterCheckpointMark(5)
     restriction = _UnboundedSourceRestriction(
         source, checkpoint, Timestamp.of(5))
-    self.assertEqual(restriction.checkpoint, checkpoint)
-    self.assertEqual(restriction.watermark, Timestamp.of(5))
+    self.assertEqual(restriction.checkpoint(), checkpoint)
+    self.assertEqual(restriction.watermark(), Timestamp.of(5))
 
 
 class UnboundedSourceRestrictionTrackerTest(unittest.TestCase):
@@ -373,8 +374,8 @@ class UnboundedSourceRestrictionTrackerTest(unittest.TestCase):
     result = tracker.try_split(0.5)
     self.assertIsNotNone(result)
     primary, residual = result
-    self.assertIsInstance(primary.source, _EmptyUnboundedSource)
-    self.assertIsNotNone(residual.checkpoint)
+    self.assertIsInstance(primary.source(), _EmptyUnboundedSource)
+    self.assertIsNotNone(residual.checkpoint())
 
   def test_try_split_before_start_returns_none(self):
     source = _CounterUnboundedSource(10)
@@ -403,9 +404,9 @@ class UnboundedSourceRestrictionCoderTest(unittest.TestCase):
     decoded = coder.decode(encoded)
 
     self.assertIsInstance(decoded, _UnboundedSourceRestriction)
-    self.assertIsInstance(decoded.source, _CounterUnboundedSource)
-    self.assertEqual(decoded.source.num_elements, 10)
-    self.assertEqual(decoded.checkpoint.count, 5)
+    self.assertIsInstance(decoded.source(), _CounterUnboundedSource)
+    self.assertEqual(decoded.source().num_elements, 10)
+    self.assertEqual(decoded.checkpoint().count, 5)
 
   def test_encode_decode_no_checkpoint(self):
     source = _CounterUnboundedSource(10)
@@ -416,7 +417,7 @@ class UnboundedSourceRestrictionCoderTest(unittest.TestCase):
     decoded = coder.decode(encoded)
 
     self.assertIsInstance(decoded, _UnboundedSourceRestriction)
-    self.assertIsNone(decoded.checkpoint)
+    self.assertIsNone(decoded.checkpoint())
 
 
 class UnboundedSourceRestrictionProviderTest(unittest.TestCase):
@@ -425,8 +426,8 @@ class UnboundedSourceRestrictionProviderTest(unittest.TestCase):
     provider = _UnboundedSourceRestrictionProvider()
     restriction = provider.initial_restriction(source)
     self.assertIsInstance(restriction, _UnboundedSourceRestriction)
-    self.assertEqual(restriction.source, source)
-    self.assertIsNone(restriction.checkpoint)
+    self.assertEqual(restriction.source(), source)
+    self.assertIsNone(restriction.checkpoint())
 
   def test_create_tracker(self):
     source = _CounterUnboundedSource(10)
@@ -450,7 +451,7 @@ class UnboundedSourceRestrictionProviderTest(unittest.TestCase):
     provider = _UnboundedSourceRestrictionProvider()
     splits = list(provider.split(source, restriction))
     self.assertEqual(len(splits), 1)
-    self.assertEqual(splits[0].checkpoint, checkpoint)
+    self.assertEqual(splits[0].checkpoint(), checkpoint)
 
   def test_restriction_size(self):
     source = _CounterUnboundedSource(10)
@@ -560,6 +561,180 @@ class PeriodicImpulseSourceEndToEndTest(unittest.TestCase):
       while reader2.advance():
         elements.append(reader2.get_current())
     self.assertEqual(len(elements), 7)
+
+
+class BoundedReadFromUnboundedSourceTest(unittest.TestCase):
+  """Tests for BoundedReadFromUnboundedSource PTransform."""
+
+  def test_bounded_read_simple(self):
+    """Read all elements from a finite unbounded source."""
+    with TestPipeline() as p:
+      result = p | BoundedReadFromUnboundedSource(
+          _CounterUnboundedSource(5), max_num_records=5)
+      assert_that(result, equal_to([0, 1, 2, 3, 4]))
+
+  def test_bounded_read_max_records_less_than_source(self):
+    """Read fewer elements than the source has."""
+    with TestPipeline() as p:
+      result = p | BoundedReadFromUnboundedSource(
+          _CounterUnboundedSource(100), max_num_records=10)
+      assert_that(result, equal_to(list(range(10))))
+
+  def test_bounded_read_empty(self):
+    """Read from an empty source."""
+    with TestPipeline() as p:
+      result = p | BoundedReadFromUnboundedSource(
+          _CounterUnboundedSource(0), max_num_records=10)
+      assert_that(result, equal_to([]))
+
+  def test_bounded_read_zero_records(self):
+    """Request zero records."""
+    with TestPipeline() as p:
+      result = p | BoundedReadFromUnboundedSource(
+          _CounterUnboundedSource(10), max_num_records=0)
+      assert_that(result, equal_to([]))
+
+  def test_bounded_read_with_map(self):
+    """Read with a downstream Map transform."""
+    with TestPipeline() as p:
+      result = (
+          p
+          | BoundedReadFromUnboundedSource(
+              _CounterUnboundedSource(5), max_num_records=5)
+          | beam.Map(lambda x: x * 2))
+      assert_that(result, equal_to([0, 2, 4, 6, 8]))
+
+  def test_with_max_num_records_method(self):
+    """Test the with_max_num_records chaining method."""
+    transform = BoundedReadFromUnboundedSource(
+        _CounterUnboundedSource(10)).with_max_num_records(5)
+    self.assertEqual(transform._max_num_records, 5)
+
+  def test_with_max_read_time_method(self):
+    """Test the with_max_read_time chaining method."""
+    transform = BoundedReadFromUnboundedSource(
+        _CounterUnboundedSource(10)).with_max_read_time(30.0)
+    self.assertEqual(transform._max_read_time_secs, 30.0)
+
+  def test_type_error_non_unbounded_source(self):
+    """BoundedReadFromUnboundedSource should reject non-UnboundedSource."""
+    with self.assertRaises(TypeError):
+      BoundedReadFromUnboundedSource("not a source")
+
+
+class ReadWithMaxRecordsTest(unittest.TestCase):
+  """Tests for Read().with_max_num_records() and with_max_read_time()."""
+
+  def test_read_with_max_num_records(self):
+    """Read.with_max_num_records produces a BoundedReadFromUnboundedSource."""
+    transform = Read(_CounterUnboundedSource(100)).with_max_num_records(10)
+    self.assertIsInstance(transform, BoundedReadFromUnboundedSource)
+    self.assertEqual(transform._max_num_records, 10)
+
+  def test_read_with_max_read_time(self):
+    """Read.with_max_read_time produces a BoundedReadFromUnboundedSource."""
+    transform = Read(_CounterUnboundedSource(100)).with_max_read_time(5.0)
+    self.assertIsInstance(transform, BoundedReadFromUnboundedSource)
+    self.assertEqual(transform._max_read_time_secs, 5.0)
+
+  def test_read_with_max_num_records_end_to_end(self):
+    """Read bounded amount from unbounded source via with_max_num_records."""
+    with TestPipeline() as p:
+      result = (
+          p
+          | Read(_CounterUnboundedSource(100)).with_max_num_records(10))
+      assert_that(result, equal_to(list(range(10))))
+
+  def test_read_with_max_num_records_type_error(self):
+    """with_max_num_records should fail on BoundedSource."""
+    from apache_beam.io.iobase import BoundedSource
+    class FakeBounded(BoundedSource):
+      pass
+    with self.assertRaises(TypeError):
+      Read(FakeBounded()).with_max_num_records(10)
+
+  def test_read_with_max_read_time_type_error(self):
+    """with_max_read_time should fail on BoundedSource."""
+    from apache_beam.io.iobase import BoundedSource
+    class FakeBounded(BoundedSource):
+      pass
+    with self.assertRaises(TypeError):
+      Read(FakeBounded()).with_max_read_time(5.0)
+
+
+class DedupingValidationTest(unittest.TestCase):
+  """Tests for requires_deduping / get_current_record_id validation."""
+
+  def test_deduping_with_valid_reader(self):
+    """Source with requires_deduping=True and proper get_current_record_id
+    should pass validation."""
+    class _DedupingSource(UnboundedSource):
+      def split(self, desired_num_splits, pipeline_options=None):
+        return [self]
+      def create_reader(self, pipeline_options, checkpoint_mark=None):
+        return _DedupingReader(self)
+      def requires_deduping(self):
+        return True
+
+    class _DedupingReader(UnboundedReader):
+      def __init__(self, source):
+        self._source = source
+      def start(self):
+        return False
+      def advance(self):
+        return False
+      def get_current(self):
+        raise StopIteration
+      def get_watermark(self):
+        return MAX_TIMESTAMP
+      def get_checkpoint_mark(self):
+        return NOOP_CHECKPOINT_MARK
+      def get_current_source(self):
+        return self._source
+      def get_current_record_id(self):
+        return b'some-unique-id-1234'
+
+    source = _DedupingSource()
+    # Should not raise - reader properly overrides get_current_record_id
+    source._validate_deduping()
+
+  def test_deduping_without_record_id_raises(self):
+    """Source with requires_deduping=True but no get_current_record_id
+    override should raise NotImplementedError."""
+    class _BadDedupingSource(UnboundedSource):
+      def split(self, desired_num_splits, pipeline_options=None):
+        return [self]
+      def create_reader(self, pipeline_options, checkpoint_mark=None):
+        return _BadDedupingReader(self)
+      def requires_deduping(self):
+        return True
+
+    class _BadDedupingReader(UnboundedReader):
+      """Reader that does NOT override get_current_record_id."""
+      def __init__(self, source):
+        self._source = source
+      def start(self):
+        return False
+      def advance(self):
+        return False
+      def get_current(self):
+        raise StopIteration
+      def get_watermark(self):
+        return MAX_TIMESTAMP
+      def get_checkpoint_mark(self):
+        return NOOP_CHECKPOINT_MARK
+      def get_current_source(self):
+        return self._source
+
+    source = _BadDedupingSource()
+    with self.assertRaises(NotImplementedError):
+      source._validate_deduping()
+
+  def test_no_deduping_skips_validation(self):
+    """Source with requires_deduping=False should pass validation always."""
+    source = _CounterUnboundedSource(10)
+    # Should not raise
+    source._validate_deduping()
 
 
 if __name__ == '__main__':
