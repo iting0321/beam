@@ -27,6 +27,8 @@ from apache_beam.transforms.ptransform import *
 from apache_beam.transforms.stats import *
 from apache_beam.transforms.timeutil import TimeDomain
 from apache_beam.transforms.util import *
+# Import watch after other transforms to avoid circular imports
+from apache_beam.transforms import watch
 
 # No backwards compatibility guarantees.
 try:
