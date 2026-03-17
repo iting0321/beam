@@ -34,13 +34,13 @@ def run():
 
         (
             p
-            | beam.Create(["start"])
+            | beam.Create(["polling"])
             | watch.Watch(TimePollFn())
                   .with_poll_interval(5.0)
                   .with_termination_per_input(watch.AfterIterations(duration))
             | beam.Map(print)
         )
-
+    print("Pipeline exited")
 
 if __name__ == "__main__":
     run()
